@@ -9,7 +9,9 @@ from gen_weights import quantize, generate_header, QUANTIZATION_SCALE, BIAS_SCAL
 # With --round-robin, PE i gets the input channels i, i+n, i+2n, .. instead, in that order.
 # Biases are only needed by the join that adds up the PEs' partial sums, so they are whole.
 # The conv1 input is split the same way by gen_dataset.py --split-channels.
-# The fc layers run unsplit on a single PE, so their weights and biases are written whole.
+# The fc layers are written whole, unless --fc-pes splits them along C_out: PE i of fc layer L
+# gets the output neurons [i*C_out/n, (i+1)*C_out/n), so its weights are a block of rows,
+# [C_out/n][C_in], and its bias the same block.
 
 OUTPUT_DIR = './slices'
 
@@ -26,12 +28,17 @@ if __name__ == '__main__':
     parser.add_argument('--pes', default=DEFAULT_PES, help='PEs of conv1..conv5, comma separated')
     parser.add_argument('--round-robin', action='store_true',
                         help='PE i gets the input channels i, i+n, i+2n, .. instead of a contiguous block')
+    parser.add_argument('--fc-pes', help='PEs of fc6..fc8, comma separated (default: whole, one PE)')
     parser.add_argument('--output-dir', default=OUTPUT_DIR, help='directory to write .h files to')
     args = parser.parse_args()
 
     pes = [int(n) for n in args.pes.split(',')]
     if len(pes) != len(CONV_LAYERS):
         raise SystemExit(f'--pes needs {len(CONV_LAYERS)} values, got {len(pes)}')
+
+    fc_pes = [int(n) for n in args.fc_pes.split(',')] if args.fc_pes else None
+    if fc_pes and len(fc_pes) != len(FC_LAYERS):
+        raise SystemExit(f'--fc-pes needs {len(FC_LAYERS)} values, got {len(fc_pes)}')
 
     model = models.alexnet(weights=models.AlexNet_Weights.DEFAULT)
     model.eval()
@@ -52,9 +59,20 @@ if __name__ == '__main__':
 
         generate_header(f'bias{layer}', b, root=args.output_dir)
 
-    for layer, cls in FC_LAYERS.items():
+    for k, (layer, cls) in enumerate(FC_LAYERS.items()):
         w = quantize(state[f'classifier.{cls}.weight'], QUANTIZATION_SCALE)  # [C_out][C_in]
         b = quantize(state[f'classifier.{cls}.bias'], BIAS_SCALE)
 
-        generate_header(f'fc{layer}_weight', w, root=args.output_dir)
-        generate_header(f'fc{layer}_bias', b, root=args.output_dir)
+        if not fc_pes:
+            generate_header(f'fc{layer}_weight', w, root=args.output_dir)
+            generate_header(f'fc{layer}_bias', b, root=args.output_dir)
+            continue
+
+        c_out, n_pes = w.shape[0], fc_pes[k]
+        if c_out % n_pes:
+            raise SystemExit(f'fc{layer}: C_out = {c_out} is not divisible by {n_pes} PEs')
+
+        d = c_out // n_pes
+        for pe in range(n_pes):
+            generate_header(f'fc{layer}_{pe}_weight', w[pe*d:(pe + 1)*d], root=args.output_dir)
+            generate_header(f'fc{layer}_{pe}_bias', b[pe*d:(pe + 1)*d], root=args.output_dir)
