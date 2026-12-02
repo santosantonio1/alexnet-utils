@@ -73,7 +73,7 @@ layer on the worst image. It exits with 1 if any int32 accumulator can overflow.
 **5. Split the weights per PE** (multi-PE AlexNet, each conv layer split along C_in):
 
 ```sh
-python gen_slices.py [--pes 3,8,4,6,4] [--fc-pes 8,4,4] [--output-dir ./slices]
+python gen_slices.py [--pes 3,8,4,6,4] [--fc-pes 8,4,4 [--fc6-rows]] [--output-dir ./slices]
 ```
 
 `--pes` is the number of PEs of conv1..conv5. PE `i` of conv layer `L` gets a contiguous block
@@ -84,7 +84,10 @@ of `C_in/n` input channels of every output channel, written to `cL_i_weight.h` a
 split with `gen_dataset.py --split-channels`. Without `--fc-pes`, the fc weights and biases are
 written whole to `fcL_weight.h`/`fcL_bias.h` (`L` = 6, 7, 8). `--fc-pes` is the number of PEs of
 fc6..fc8: PE `i` of fc layer `L` gets a contiguous block of `C_out/n` output neurons, written to
-`fcL_i_weight.h` as `[C_out/n][C_in]` (a block of rows) and `fcL_i_bias.h`.
+`fcL_i_weight.h` as `[C_out/n][C_in]` (a block of rows) and `fcL_i_bias.h`. With `--fc6-rows`, each
+fc6 block is written one pool5 row at a time, `[H][C_out/n][C][W]` instead of `[C_out/n][C][H][W]`
+(pool5 is 256x6x6, flattened CHW), for an fc6 that takes pool5 row by row: the weights of row `h`
+are then one contiguous `[C_out/n][C*W]` matrix.
 
 ## Quantization scheme
 

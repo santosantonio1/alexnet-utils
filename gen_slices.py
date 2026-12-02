@@ -12,6 +12,9 @@ from gen_weights import quantize, generate_header, QUANTIZATION_SCALE, BIAS_SCAL
 # The fc layers are written whole, unless --fc-pes splits them along C_out: PE i of fc layer L
 # gets the output neurons [i*C_out/n, (i+1)*C_out/n), so its weights are a block of rows,
 # [C_out/n][C_in], and its bias the same block.
+# With --fc6-rows (needs --fc-pes), each fc6 block is written one pool5 row at a time, for an fc6 that
+# takes pool5 row by row: [H][C_out/n][C][W] instead of [C_out/n][C][H][W] (the flattened pool5 is
+# CHW, 256x6x6), so the weights of pool5 row h are one contiguous [C_out/n][C*W] matrix.
 
 OUTPUT_DIR = './slices'
 
@@ -29,6 +32,8 @@ if __name__ == '__main__':
     parser.add_argument('--round-robin', action='store_true',
                         help='PE i gets the input channels i, i+n, i+2n, .. instead of a contiguous block')
     parser.add_argument('--fc-pes', help='PEs of fc6..fc8, comma separated (default: whole, one PE)')
+    parser.add_argument('--fc6-rows', action='store_true',
+                        help='write each fc6 block per pool5 row, [H][C_out/n][C][W] (needs --fc-pes)')
     parser.add_argument('--output-dir', default=OUTPUT_DIR, help='directory to write .h files to')
     args = parser.parse_args()
 
@@ -39,6 +44,8 @@ if __name__ == '__main__':
     fc_pes = [int(n) for n in args.fc_pes.split(',')] if args.fc_pes else None
     if fc_pes and len(fc_pes) != len(FC_LAYERS):
         raise SystemExit(f'--fc-pes needs {len(FC_LAYERS)} values, got {len(fc_pes)}')
+    if args.fc6_rows and not fc_pes:
+        raise SystemExit('--fc6-rows needs --fc-pes')
 
     model = models.alexnet(weights=models.AlexNet_Weights.DEFAULT)
     model.eval()
@@ -74,5 +81,8 @@ if __name__ == '__main__':
 
         d = c_out // n_pes
         for pe in range(n_pes):
-            generate_header(f'fc{layer}_{pe}_weight', w[pe*d:(pe + 1)*d], root=args.output_dir)
+            block = w[pe*d:(pe + 1)*d]                                      # [d][C_in]
+            if layer == 6 and args.fc6_rows:
+                block = block.reshape(d, 256, 6, 6).transpose(2, 0, 1, 3)   # [d][C][H][W] -> [H][d][C][W]
+            generate_header(f'fc{layer}_{pe}_weight', block, root=args.output_dir)
             generate_header(f'fc{layer}_{pe}_bias', b[pe*d:(pe + 1)*d], root=args.output_dir)
